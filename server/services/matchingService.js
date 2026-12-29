@@ -1,29 +1,38 @@
 // services/matchingService.js
 // Finds drivers for a ride request AND runs the "offer" process:
-//   - sends ride:request to the nearest 3 drivers at once, with a countdown
-//   - a decline or a timeout passes the ride to the next 3 drivers
+//   - sends ride:request to the nearest drivers at once, with a countdown
+//   - a decline or a timeout passes the ride to the next batch
 //   - if nobody is left, the ride is cancelled (atomic: only if still "requested")
 // It searches the DriverStatus collection (NOT Ride), because that is
 // where each driver's live location is stored.
+//
+// FIXED (Option F): the dispatch values (batch size, countdown, "not heard from"
+// limit and search radius) are no longer constants in this file. They are read
+// from Settings through settingsService, so the admin can change them.
 
-const crypto = require('crypto')                        // NEW: random ids for each batch
+const crypto = require('crypto')                        // random ids for each batch
 const DriverStatus = require('../models/DriverStatus')
-const Ride = require('../models/Ride')                  // NEW: to read and update the ride
+const Ride = require('../models/Ride')                  // to read and update the ride
+const settingsService = require('./settingsService')    // NEW: the dispatch values come from Settings
 
-const MAX_DISTANCE_KM = 5   // only drivers within 5 km of the pickup point
+// ---------------------------------------------------------------
+// These two STAY as constants. They are internal query limits that protect
+// the server, not business rules, so the admin should not change them.
+// ---------------------------------------------------------------
 const SEARCH_LIMIT = 50     // how many nearby candidates we load before filtering
 const RESULT_LIMIT = 10     // how many drivers we return at most (default)
 
 // ---------------------------------------------------------------
-// NEW. Settings for the offer process.
-// [TO CONFIRM] values. They move into the Settings model in option F.
+// FIXED: these four constants were REMOVED from this file. They are now in Settings
+// (settings.dispatch), with the same starting values:
+//   MAX_DISTANCE_KM (5)        -> dispatch.matchRadiusKm
+//   OFFER_BATCH_SIZE (3)       -> dispatch.offerBatchSize
+//   OFFER_TIMEOUT_SEC (20)     -> dispatch.offerTimeoutSec
+//   DRIVER_STALE_MS (3 min)    -> dispatch.driverStaleSec (in SECONDS now)
 // ---------------------------------------------------------------
-const OFFER_BATCH_SIZE = 3        // how many drivers get the request at once
-const OFFER_TIMEOUT_SEC = 20      // seconds a driver has to answer (the countdown)
-const DRIVER_STALE_MS = 3 * 60 * 1000 // a driver not heard from for 3 minutes is skipped (weak signal)
 
 // ---------------------------------------------------------------
-// NEW. Who is currently being offered which ride. Kept in server memory.
+// Who is currently being offered which ride. Kept in server memory.
 //   key   : rideId (text)
 //   value : { batchId, pending: Set of driverId (text), timer, expiresAt }
 // "pending" = drivers who got the request and have not answered yet.
@@ -57,35 +66,41 @@ const distanceKmBetween = (pointA, pointB) => {
 // ---------------------------------------------------------------
 // Main search function (used by the offer process below).
 // Input : pickupCoords = [longitude, latitude], vehicleType = 'bike' | 'rickshaw' | 'car' | 'van'
-//         excludeDriverIds = drivers to skip (those who already had their turn)   // NEW
-//         limit = how many drivers to return at most                              // NEW
+//         excludeDriverIds = drivers to skip (those who already had their turn)
+//         limit = how many drivers to return at most
+//         dispatch = NEW: the dispatch settings. Optional: if it is missing,
+//                    we read them from Settings (cached), so old callers
+//                    like createRide still work without any change.
 // Output: an array of nearby drivers, nearest first
 // ---------------------------------------------------------------
-const findNearbyDrivers = async (pickupCoords, vehicleType, excludeDriverIds = [], limit = RESULT_LIMIT) => {
+const findNearbyDrivers = async (pickupCoords, vehicleType, excludeDriverIds = [], limit = RESULT_LIMIT, dispatch = null) => {
     // 1) Check the pickup point is [number, number]
     if (!Array.isArray(pickupCoords) || pickupCoords.length !== 2 ||
         typeof pickupCoords[0] !== 'number' || typeof pickupCoords[1] !== 'number') {
         throw new Error('pickupCoords must be [longitude, latitude]')
     }
 
+    // NEW: the radius and the "not heard from" limit come from Settings
+    const { matchRadiusKm, driverStaleSec } = dispatch || (await settingsService.getSettings()).dispatch
+
     // 2) Ask MongoDB for drivers who are:
     //    - online
     //    - not on another ride (currentRide is empty)
-    //    - NEW: not in the "already had their turn" list
-    //    - NEW: heard from recently (lastSeenAt), so we do not offer a ride
+    //    - not in the "already had their turn" list
+    //    - heard from recently (lastSeenAt), so we do not offer a ride
     //      to a phone that lost its signal a long time ago
-    //    - within 5 km of the pickup point
+    //    - within the match radius of the pickup point
     //    $near also sorts the results, nearest first.
     //    $maxDistance is in METRES, so we multiply km by 1000.
     const candidates = await DriverStatus.find({
         isOnline: true,
         currentRide: null,
-        driver: { $nin: excludeDriverIds },                              // NEW
-        lastSeenAt: { $gte: new Date(Date.now() - DRIVER_STALE_MS) },    // NEW
+        driver: { $nin: excludeDriverIds },
+        lastSeenAt: { $gte: new Date(Date.now() - driverStaleSec * 1000) },   // FIXED: seconds from Settings
         location: {
             $near: {
                 $geometry: { type: 'Point', coordinates: pickupCoords },
-                $maxDistance: MAX_DISTANCE_KM * 1000,
+                $maxDistance: matchRadiusKm * 1000,                           // FIXED: km from Settings
             },
         },
     })
@@ -120,7 +135,7 @@ const findNearbyDrivers = async (pickupCoords, vehicleType, excludeDriverIds = [
             distanceKm: Math.round(distanceKmBetween(pickupCoords, status.location.coordinates) * 100) / 100,
         })
 
-        // FIXED: was RESULT_LIMIT. Stop once we have as many as the caller asked for.
+        // Stop once we have as many as the caller asked for.
         if (matches.length === limit) break
     }
 
@@ -129,11 +144,12 @@ const findNearbyDrivers = async (pickupCoords, vehicleType, excludeDriverIds = [
 }
 
 // ---------------------------------------------------------------
-// NEW. Cancel a ride that nobody accepted.
+// Cancel a ride that nobody accepted.
 // ATOMIC: the update works only if the ride is STILL "requested".
 // If a driver accepted a moment ago, the filter does not match, nothing
 // changes, and the accept wins. A late accept and this timeout can never collide.
 // Returns true if WE cancelled it, false if it was not "requested" any more.
+// (UNCHANGED in Option F)
 // ---------------------------------------------------------------
 const cancelUnaccepted = async (io, rideId, reason) => {
     const ride = await Ride.findOneAndUpdate(
@@ -154,7 +170,7 @@ const cancelUnaccepted = async (io, rideId, reason) => {
 }
 
 // ---------------------------------------------------------------
-// NEW. Offer the ride to the next batch of drivers (up to 3 at once).
+// Offer the ride to the next batch of drivers.
 // Returns the drivers who were offered the ride (an empty list if none).
 // ---------------------------------------------------------------
 const sendNextBatch = async (io, rideId) => {
@@ -165,12 +181,17 @@ const sendNextBatch = async (io, rideId) => {
         return []
     }
 
-    // 2) Find up to 3 drivers who have not had their turn yet
+    // NEW: read the dispatch values from Settings (cached for a short time).
+    // We read them ONCE here and use the same values for the whole batch.
+    const { dispatch } = await settingsService.getSettings()
+
+    // 2) Find the next drivers who have not had their turn yet
     const drivers = await findNearbyDrivers(
         ride.pickupLocation.coordinates,
         ride.vehicleTypeRequested,
         ride.declinedBy || [],
-        OFFER_BATCH_SIZE
+        dispatch.offerBatchSize,   // FIXED: was the constant OFFER_BATCH_SIZE
+        dispatch                   // NEW: the same values, so findNearbyDrivers does not read Settings again
     )
 
     // 3) Nobody left to ask: cancel the ride (atomic, see cancelUnaccepted)
@@ -182,7 +203,7 @@ const sendNextBatch = async (io, rideId) => {
     // 4) Remember this batch and start the countdown.
     //    batchId lets the timer know whether it still belongs to the CURRENT batch.
     const batchId = crypto.randomUUID()
-    const expiresAt = new Date(Date.now() + OFFER_TIMEOUT_SEC * 1000)
+    const expiresAt = new Date(Date.now() + dispatch.offerTimeoutSec * 1000)   // FIXED: from Settings
 
     // Safety: if an old entry is somehow still there, stop its timer first
     const old = offers.get(rideId)
@@ -192,7 +213,7 @@ const sendNextBatch = async (io, rideId) => {
         onBatchTimeout(io, rideId, batchId).catch((err) => {
             console.error(`Offer timeout error for ride ${rideId}:`, err.message)
         })
-    }, OFFER_TIMEOUT_SEC * 1000)
+    }, dispatch.offerTimeoutSec * 1000)   // FIXED: from Settings
     timer.unref() // a waiting timer must not keep the program alive on shutdown
 
     offers.set(rideId, {
@@ -215,9 +236,9 @@ const sendNextBatch = async (io, rideId) => {
             estimatedDurationMin: ride.estimatedDurationMin,
             fareRangeMin: ride.fareRangeMin,
             fareRangeMax: ride.fareRangeMax,
-            distanceToPickupKm: driver.distanceKm,   // how far THIS driver is from the pickup
-            countdownSec: OFFER_TIMEOUT_SEC,
-            expiresAt: expiresAt.toISOString(),      // the server's clock: the app counts down to this
+            distanceToPickupKm: driver.distanceKm,        // how far THIS driver is from the pickup
+            countdownSec: dispatch.offerTimeoutSec,       // FIXED: from Settings
+            expiresAt: expiresAt.toISOString(),           // the server's clock: the app counts down to this
         })
     }
 
@@ -225,8 +246,9 @@ const sendNextBatch = async (io, rideId) => {
 }
 
 // ---------------------------------------------------------------
-// NEW. The countdown ran out. Drivers who did not answer lose their turn,
+// The countdown ran out. Drivers who did not answer lose their turn,
 // and the ride goes to the next batch.
+// (UNCHANGED in Option F)
 // ---------------------------------------------------------------
 const onBatchTimeout = async (io, rideId, batchId) => {
     // 1) Is this timer still for the CURRENT batch? If the batch was already
@@ -256,18 +278,20 @@ const onBatchTimeout = async (io, rideId, batchId) => {
 }
 
 // ---------------------------------------------------------------
-// NEW. First call after a ride is created (rideController.createRide).
+// First call after a ride is created (rideController.createRide).
 // Returns the drivers of the first batch.
+// (UNCHANGED in Option F)
 // ---------------------------------------------------------------
 const startDispatch = async (io, ride) => {
     return sendNextBatch(io, ride._id.toString())
 }
 
 // ---------------------------------------------------------------
-// NEW. A driver declines (rideSocket 'ride:decline' calls this).
+// A driver declines (rideSocket 'ride:decline' calls this).
 // Allowed ONLY for a driver who is currently being offered this ride.
 // Input : rideId and driverId as text
 // Output: { ok: true } or { ok: false, error: '...' }
+// (UNCHANGED in Option F)
 // ---------------------------------------------------------------
 const declineOffer = async (io, rideId, driverId) => {
     // 1) Was this driver really offered this ride, and not answered yet?
@@ -297,10 +321,11 @@ const declineOffer = async (io, rideId, driverId) => {
 }
 
 // ---------------------------------------------------------------
-// NEW. Stop offering a ride (someone accepted it, or the rider cancelled).
+// Stop offering a ride (someone accepted it, or the rider cancelled).
 // Stops the countdown and tells the other drivers to remove the request card.
 // reason         : 'taken' or 'cancelled'
 // exceptDriverId : the driver who won (text), so we do not tell them it is gone
+// (UNCHANGED in Option F)
 // ---------------------------------------------------------------
 const closeOffers = (io, rideId, reason, exceptDriverId = null) => {
     const entry = offers.get(rideId)

@@ -46,6 +46,27 @@ const rideSchema = new mongoose.Schema({
     fareRangeMax: {
         type: Number,
     },
+
+    // NEW: the operating-cost floor of this trip at the time of the estimate
+    // (whole rupees). The shown minimum was never below it.
+    floor: {
+        type: Number,
+        min: 0,
+    },
+
+    // NEW: true when the floor had to raise the shown minimum.
+    // Where it happens often, the fare rates are too low (the admin can see this later).
+    floorApplied: {
+        type: Boolean,
+    },
+
+    // NEW: where the fare range came from: 'rules' (Settings) or 'ai' (task E).
+    // Rides made before Option F have no value here.
+    fareSource: {
+        type: String,
+        enum: ['ai', 'rules'],
+    },
+
     finalFare: {
         type: Number,
     },
@@ -88,6 +109,18 @@ const rideSchema = new mongoose.Schema({
     cancellationFee: {
         type: Number,
         default: 0,
+    },
+
+    // NEW: what happened to the cancellation fee. The app does not take money,
+    // so the rider pays the driver directly and the driver confirms:
+    //   none      = no fee was charged (the default)
+    //   pending   = a fee is owed and not yet confirmed by the driver
+    //   confirmed = the driver said "Received"
+    // The confirm step itself (endpoint, socket message, complaint) is task G.
+    cancellationFeeStatus: {
+        type: String,
+        enum: ['none', 'pending', 'confirmed'],
+        default: 'none',
     },
 
     // NEW: drivers who already had their turn for this ride. A driver lands here

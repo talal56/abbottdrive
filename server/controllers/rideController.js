@@ -8,10 +8,12 @@ const DriverStatus = require('../models/DriverStatus')
 const osrmService = require('../services/osrmService')
 const fareService = require('../services/fareService')
 const matchingService = require('../services/matchingService')
+const settingsService = require('../services/settingsService') // NEW: cancellation values now come from Settings
 
 const VEHICLE_TYPES = ['bike', 'rickshaw', 'car', 'van']
-const CANCEL_GRACE_MS = 2 * 60 * 1000 // free cancellation for 2 minutes after accept
-const CANCEL_FEE = 50                 // rupees [TO CONFIRM]
+// FIXED: CANCEL_GRACE_MS and CANCEL_FEE were removed from this file.
+// The grace time and the fee now live in Settings (settings.cancellation),
+// so the admin can change them.
 
 // The only allowed order of statuses. A driver can move a ride one step forward.
 const NEXT_STATUS = {
@@ -27,6 +29,39 @@ const isValidPoint = (loc) => {
     const [lng, lat] = loc.coordinates
     return typeof lng === 'number' && typeof lat === 'number' &&
         lng >= -180 && lng <= 180 && lat >= -90 && lat <= 90
+}
+
+// ---------------------------------------------------------------
+// NEW. Helper: turn a fare or settings problem into a clear answer.
+// fareService and settingsService give their errors a short "code".
+// It returns true if it already sent the answer, so the caller can stop:
+//     if (sendFareError(err, res)) return
+// Details go to the server log, the rider gets only a short safe message.
+// ---------------------------------------------------------------
+const sendFareError = (err, res) => {
+    // The vehicle type is switched off in this city (for example rickshaw)
+    if (err.code === 'VEHICLE_DISABLED') {
+        res.status(400).json({ error: 'This vehicle type is not available in your city' })
+        return true
+    }
+    // The vehicle type does not exist
+    if (err.code === 'VEHICLE_UNKNOWN') {
+        res.status(400).json({ error: 'Invalid vehicle type' })
+        return true
+    }
+    // The trip cannot be priced, for example pickup and drop-off are the same place (distance 0)
+    if (err.code === 'FARE_BAD_INPUT') {
+        console.warn('Fare input problem:', err.message)
+        res.status(400).json({ error: 'A fare cannot be worked out for this trip. Check the pickup and drop-off points' })
+        return true
+    }
+    // The Settings or the reference vehicle profile are missing: a server problem, not the rider's
+    if (['SETTINGS_MISSING', 'SETTINGS_BAD_CITY', 'PROFILE_MISSING', 'PROFILE_BAD_TYPE'].includes(err.code)) {
+        console.error('Settings problem:', err.message) // the seed hint stays in the server log
+        res.status(503).json({ error: 'Fares are not available right now. Please try again later' })
+        return true
+    }
+    return false
 }
 
 // ---------------------------------------------------------------
@@ -124,7 +159,8 @@ const createRide = async (req, res) => {
         // 1) Road distance and time from OSRM
         const routeInfo = await osrmService.getRoute(pickupLocation.coordinates, dropLocation.coordinates)
 
-        // 2) Fare range from our fare rules
+        // 2) FIXED: fare range from Settings, with the operating-cost floor.
+        //    It can refuse a switched-off vehicle type (rickshaw), see sendFareError in the catch below.
         const fareEstimate = await fareService.calculateFare({
             distanceKm: routeInfo.distanceKm,
             durationMin: routeInfo.durationMin,
@@ -141,6 +177,9 @@ const createRide = async (req, res) => {
             estimatedDurationMin: routeInfo.durationMin,
             fareRangeMin: fareEstimate.min,
             fareRangeMax: fareEstimate.max,
+            floor: fareEstimate.floor,                 // NEW
+            floorApplied: fareEstimate.floorApplied,   // NEW
+            fareSource: fareEstimate.fareSource,       // NEW: 'rules' until the AI service exists
             allowSharing: allowSharing === true,
             status: 'requested',
         })
@@ -170,6 +209,10 @@ const createRide = async (req, res) => {
 
         res.status(201).json({ ride: newRide, fareEstimate, nearbyDrivers })
     } catch (err) {
+        // NEW: a clear answer for a switched-off vehicle type, a trip that cannot be priced,
+        // or missing Settings. If it is something else, we fall through to the normal 500.
+        if (sendFareError(err, res)) return
+
         console.error('createRide error:', err)
         res.status(500).json({ error: 'Failed to create ride' })
     }
@@ -337,12 +380,31 @@ const updateRideStatus = async (req, res) => {
             return res.status(400).json({ error: 'Wrong OTP' })
         }
 
+        // NEW: work out the REAL final fare BEFORE we change anything.
+        // If it fails (for example Settings are missing), we stop here and nothing
+        // is saved: the ride stays "in-progress" and the driver can try again.
+        // This avoids a completed ride with no valid fare.
+        let fare = null
+        if (status === 'completed') {
+            try {
+                fare = await fareService.calculateFinalFare({
+                    fareRangeMin: ride.fareRangeMin,
+                    fareRangeMax: ride.fareRangeMax,
+                    distanceKm: ride.distanceKm,
+                    vehicleType: ride.vehicleTypeRequested,
+                })
+            } catch (fareErr) {
+                console.error(`Final fare error for ride ${ride._id}:`, fareErr)
+                return res.status(503).json({ error: 'The final fare could not be worked out. Please try again' })
+            }
+        }
+
         ride.status = status
 
         if (status === 'completed') {
-            // Placeholder: final fare = low end of the range.
-            // Later this will be calculated from the real trip.
-            ride.finalFare = ride.fareRangeMin
+            // FIXED: was a placeholder (the low end of the range).
+            // Now: the median of the stored range, raised to the operating-cost floor.
+            ride.finalFare = fare.finalFare
             // The driver is free again
             await DriverStatus.findOneAndUpdate({ driver: req.user.id }, { currentRide: null })
         }
@@ -367,6 +429,12 @@ const updateRideStatus = async (req, res) => {
 
 // ---------------------------------------------------------------
 // RIDER or DRIVER: cancel a ride that has not started yet
+// PATCH /api/rides/:id/cancel
+// Body (optional): { "confirmFee": true }
+//   NEW: if a cancellation fee applies, the rider must agree to it first.
+//   The first call without confirmFee answers 409 with the fee and does NOT
+//   cancel. The app shows "Cancelling costs Rs X. You will pay the driver
+//   directly", and sends the request again with confirmFee: true.
 // ---------------------------------------------------------------
 const cancelRide = async (req, res) => {
     try {
@@ -396,10 +464,27 @@ const cancelRide = async (req, res) => {
         const wasRequested = ride.status === 'requested'
 
         // Fee rule: only the RIDER pays, only after a driver accepted,
-        // and only after the 2-minute grace period has passed.
+        // and only after the grace period has passed.
+        // FIXED: the grace time and the fee come from Settings now (were constants).
+        // Settings are read only when a fee could apply, so cancelling a ride that
+        // nobody accepted never depends on Settings.
         let fee = 0
-        if (isRider && ride.acceptedAt && Date.now() - ride.acceptedAt.getTime() > CANCEL_GRACE_MS) {
-            fee = CANCEL_FEE
+        if (isRider && ride.acceptedAt) {
+            const settings = await settingsService.getSettings()
+            const graceMs = settings.cancellation.graceSec * 1000
+            if (Date.now() - ride.acceptedAt.getTime() > graceMs) {
+                fee = settings.cancellation.fee
+            }
+        }
+
+        // NEW: a fee applies but the rider has not agreed yet. Nothing is changed.
+        const confirmFee = (req.body || {}).confirmFee === true
+        if (fee > 0 && !confirmFee) {
+            return res.status(409).json({
+                error: 'A cancellation fee applies. Send confirmFee: true to cancel',
+                code: 'FEE_CONFIRMATION_REQUIRED',
+                cancellationFee: fee,
+            })
         }
 
         // Free the driver if one was assigned
@@ -410,6 +495,9 @@ const cancelRide = async (req, res) => {
         ride.status = 'cancelled'
         ride.cancelledBy = isRider ? 'rider' : 'driver'
         ride.cancellationFee = fee
+        // NEW: a fee is owed and the driver has not confirmed it yet.
+        // The app does not take money: the rider pays the driver directly (task G adds the confirm step).
+        ride.cancellationFeeStatus = fee > 0 ? 'pending' : 'none'
         await ride.save()
 
         // NEW: real-time
@@ -431,6 +519,9 @@ const cancelRide = async (req, res) => {
         if (!isRider) delete data.otp
         res.status(200).json({ ride: data })
     } catch (err) {
+        // NEW: if the Settings could not be read, say so clearly (nothing was changed)
+        if (sendFareError(err, res)) return
+
         console.error('cancelRide error:', err)
         res.status(500).json({ error: 'Failed to cancel ride' })
     }
