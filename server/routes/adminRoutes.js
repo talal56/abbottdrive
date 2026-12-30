@@ -7,6 +7,7 @@ const router = express.Router()
 const adminController = require('../controllers/adminController')
 const authMiddleware = require('../middleware/authMiddleware')
 const roleMiddleware = require('../middleware/roleMiddleware')
+const { settingsUpdateValidation } = require('../middleware/validateInput') // NEW
 
 // SECURITY: these two lines protect EVERY route in this file.
 // router.use() runs them before any route below, so a route added later
@@ -32,16 +33,29 @@ router.patch('/vehicles/:id/approve', adminController.approveVehicle)
 // PATCH /api/admin/vehicles/:id/reject       Body: { "reason": "CNIC photo is blurry" }
 router.patch('/vehicles/:id/reject', adminController.rejectVehicle)
 
-// NEW. ADMIN: the queue of plate submissions waiting for review
+// ADMIN: the queue of plate submissions waiting for review
 // GET /api/admin/registrations
 router.get('/registrations', adminController.listRegistrations)
 
-// NEW. ADMIN: approve a plate submission (vehicle becomes "registered")
+// ADMIN: approve a plate submission (vehicle becomes "registered")
 // PATCH /api/admin/vehicles/:id/registration/approve
 router.patch('/vehicles/:id/registration/approve', adminController.approveRegistration)
 
-// NEW. ADMIN: reject a plate submission with a reason
+// ADMIN: reject a plate submission with a reason
 // PATCH /api/admin/vehicles/:id/registration/reject      Body: { "reason": "Plate does not match the paper" }
 router.patch('/vehicles/:id/registration/reject', adminController.rejectRegistration)
+
+// NEW (Option F). ADMIN: read the fare settings of a city
+// GET /api/admin/settings            (default city: Abbottabad)
+// GET /api/admin/settings?city=Name
+router.get('/settings', adminController.getSettings)
+
+// NEW (Option F). ADMIN: change some fare settings (a partial update)
+// PUT /api/admin/settings
+// Body examples: { "fuelPrices": { "petrolPerLitre": 320 } }
+//                { "vehicles": { "car": { "perKm": 42 } }, "cancellation": { "fee": 100 } }
+// Order: auth, role (both from router.use above), validation, controller.
+// settingsUpdateValidation refuses unknown fields and numbers outside the allowed ranges.
+router.put('/settings', settingsUpdateValidation, adminController.updateSettings)
 
 module.exports = router

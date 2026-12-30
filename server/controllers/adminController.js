@@ -1,11 +1,14 @@
 // controllers/adminController.js
-// Everything an ADMIN does to review a driver's vehicle submission.
+// Everything an ADMIN does to review a driver's vehicle submission,
+// and (NEW, Option F) to read and change the fare settings.
 // Only admins can reach these functions: adminRoutes.js puts
 // authMiddleware and roleMiddleware(['admin']) in front of every one.
 
 const mongoose = require('mongoose')
 const Vehicle = require('../models/Vehicle')
 const User = require('../models/User')
+const Settings = require('../models/Settings')                  // NEW
+const settingsService = require('../services/settingsService')  // NEW: to clear the cache after a change
 const uploadService = require('../services/uploadService')
 
 const DEFAULT_DEADLINE_DAYS = 60 // days an "applied" vehicle may work without a plate [TO CONFIRM]
@@ -13,6 +16,16 @@ const MAX_DEADLINE_DAYS = 180    // the admin may not give more than this
 const DAY_MS = 24 * 60 * 60 * 1000
 const STATUSES = ['pending', 'approved', 'rejected']
 const LIST_LIMIT = 50            // the most vehicles we return in one list
+
+// NEW: fuel prices older than this many days are flagged "stale" for the admin.
+// Petrol prices in Pakistan change about every two weeks. [TO CONFIRM]
+const FUEL_PRICES_STALE_DAYS = 14
+
+// NEW: the only setting paths the admin may change. The validation middleware
+// already checks this, and we check AGAIN here, so the controller is safe even
+// if a route is ever wired without the middleware.
+//   fuelPrices.x  fareRange.x  dispatch.x  cancellation.x  vehicles.<type>.x
+const SETTINGS_PATH_PATTERN = /^((fuelPrices|fareRange|dispatch|cancellation)\.[A-Za-z]+|vehicles\.(bike|rickshaw|car|van)\.[A-Za-z]+)$/
 
 // ---------------------------------------------------------------
 // Helper: the vehicle fields we send to the admin.
@@ -36,7 +49,7 @@ const vehicleFields = (vehicle) => ({
         license: Boolean(vehicle.documents && vehicle.documents.license),
         registration: Boolean(vehicle.documents && vehicle.documents.registration),
     },
-    // NEW: a plate submission waiting for review (null when there is none)
+    // a plate submission waiting for review (null when there is none)
     pendingRegistration: vehicle.pendingRegistration && vehicle.pendingRegistration.submittedAt
         ? {
             registrationNumber: vehicle.pendingRegistration.registrationNumber,
@@ -44,7 +57,7 @@ const vehicleFields = (vehicle) => ({
             hasDocument: Boolean(vehicle.pendingRegistration.document),
         }
         : null,
-    // NEW: why the last plate submission was refused
+    // why the last plate submission was refused
     registrationRejectionReason: vehicle.registrationRejectionReason,
     createdAt: vehicle.createdAt,
 })
@@ -269,7 +282,7 @@ const rejectVehicle = async (req, res) => {
 }
 
 // ---------------------------------------------------------------
-// NEW. ADMIN: the queue of plate submissions waiting for review, oldest first
+// ADMIN: the queue of plate submissions waiting for review, oldest first
 // GET /api/admin/registrations
 // These are vehicles that are already approved and "applied", where the
 // owner has sent the plate number and registration paper.
@@ -293,7 +306,7 @@ const listRegistrations = async (req, res) => {
 }
 
 // ---------------------------------------------------------------
-// NEW. ADMIN: approve a plate submission
+// ADMIN: approve a plate submission
 // PATCH /api/admin/vehicles/:id/registration/approve
 // The vehicle becomes "registered", the plate is saved, the deadline is
 // removed, and the new paper replaces the old dealer invoice.
@@ -379,7 +392,7 @@ const approveRegistration = async (req, res) => {
 }
 
 // ---------------------------------------------------------------
-// NEW. ADMIN: reject a plate submission, with a reason the driver can read
+// ADMIN: reject a plate submission, with a reason the driver can read
 // PATCH /api/admin/vehicles/:id/registration/reject
 // Body: { "reason": "The plate on the paper does not match what you typed" }
 // The vehicle stays approved and its deadline is NOT changed.
@@ -438,12 +451,180 @@ const rejectRegistration = async (req, res) => {
     }
 }
 
+// =====================================================================
+// NEW (Option F): FARE SETTINGS
+// =====================================================================
+
+// ---------------------------------------------------------------
+// NEW. Helper: which city? ?city=Abbottabad, or the default city.
+// ---------------------------------------------------------------
+const cityFromRequest = (req) => {
+    const raw = typeof req.query.city === 'string' ? req.query.city.trim() : ''
+    return raw === '' ? settingsService.DEFAULT_CITY : raw
+}
+
+// ---------------------------------------------------------------
+// NEW. Helper: the Settings data we send to the admin.
+// We pick the fields one by one (no __v) and add how old the fuel prices are,
+// so the admin can see when it is time to update them.
+// "settings" is a plain object (lean() or toObject()).
+// ---------------------------------------------------------------
+const settingsView = (settings) => {
+    const pricesTime = new Date(settings.fuelPrices.pricesDate).getTime()
+    const ageDays = Math.max(0, Math.floor((Date.now() - pricesTime) / DAY_MS))
+
+    return {
+        id: settings._id,
+        city: settings.city,
+        vehicles: settings.vehicles,
+        fuelPrices: settings.fuelPrices,
+        fuelPricesAgeDays: ageDays,
+        fuelPricesStale: ageDays > FUEL_PRICES_STALE_DAYS,
+        fareRange: settings.fareRange,
+        dispatch: settings.dispatch,
+        cancellation: settings.cancellation,
+        updatedBy: settings.updatedBy,
+        updatedAt: settings.updatedAt,
+    }
+}
+
+// ---------------------------------------------------------------
+// NEW. Helper: turn { fuelPrices: { petrolPerLitre: 320 } } into a flat list
+//   [ { path: 'fuelPrices.petrolPerLitre', value: 320 } ]
+// so we can apply the changes one by one.
+// ---------------------------------------------------------------
+const flattenSettings = (value, prefix = '') => {
+    const result = []
+    for (const key of Object.keys(value)) {
+        const path = prefix === '' ? key : `${prefix}.${key}`
+        const item = value[key]
+        if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
+            result.push(...flattenSettings(item, path)) // a group: look one level deeper
+        } else {
+            result.push({ path, value: item })
+        }
+    }
+    return result
+}
+
+// NEW. Helper: are two values the same? (dates are compared by their time)
+const sameValue = (a, b) => {
+    if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime()
+    return a === b
+}
+
+// ---------------------------------------------------------------
+// NEW. ADMIN: read the fare settings of a city
+// GET /api/admin/settings            (default city: Abbottabad)
+// GET /api/admin/settings?city=Name
+// We read MongoDB directly (not the cache), so the admin always sees the saved values.
+// ---------------------------------------------------------------
+const getSettings = async (req, res) => {
+    try {
+        const city = cityFromRequest(req)
+
+        const settings = await Settings.findOne({ city }).lean()
+        if (!settings) {
+            return res.status(404).json({ error: 'Settings for this city were not found' })
+        }
+
+        res.status(200).json({ settings: settingsView(settings) })
+    } catch (err) {
+        console.error('getSettings error:', err)
+        res.status(500).json({ error: 'Failed to fetch settings' })
+    }
+}
+
+// ---------------------------------------------------------------
+// NEW. ADMIN: change some of the fare settings (a partial update)
+// PUT /api/admin/settings
+// Body examples:
+//   { "fuelPrices": { "petrolPerLitre": 320 } }
+//   { "vehicles": { "car": { "perKm": 42 } }, "cancellation": { "fee": 100 } }
+// Only the fields that are sent change. settingsUpdateValidation (in the route)
+// has already checked the shape and the ranges of the body.
+// ---------------------------------------------------------------
+const updateSettings = async (req, res) => {
+    try {
+        const city = cityFromRequest(req)
+
+        // 1) Load the real document (not lean), because we will change it and call save()
+        const settings = await Settings.findOne({ city })
+        if (!settings) {
+            return res.status(404).json({ error: 'Settings for this city were not found' })
+        }
+
+        // 2) Apply every field of the body, and remember what really changed
+        const changes = []
+        for (const item of flattenSettings(req.body)) {
+            // Safety net: only the allowed setting paths (see SETTINGS_PATH_PATTERN)
+            if (!SETTINGS_PATH_PATTERN.test(item.path)) {
+                return res.status(400).json({ error: `${item.path} is not a setting you can change` })
+            }
+
+            // The date comes as text, the database stores a real date
+            const newValue = item.path === 'fuelPrices.pricesDate' ? new Date(item.value) : item.value
+            const oldValue = settings.get(item.path)
+
+            if (!sameValue(oldValue, newValue)) {
+                changes.push({ path: item.path, from: oldValue, to: newValue })
+                settings.set(item.path, newValue)
+            }
+        }
+
+        // 3) A fuel price changed but the admin sent no date: the prices are valid from today
+        const fuelPriceChanged = changes.some((c) =>
+            ['fuelPrices.petrolPerLitre', 'fuelPrices.cngPerKg', 'fuelPrices.electricityPerKwh'].includes(c.path))
+        const dateSent = changes.some((c) => c.path === 'fuelPrices.pricesDate')
+        if (fuelPriceChanged && !dateSent) {
+            const today = new Date()
+            changes.push({ path: 'fuelPrices.pricesDate', from: settings.get('fuelPrices.pricesDate'), to: today })
+            settings.set('fuelPrices.pricesDate', today)
+        }
+
+        // 4) Nothing really changed (the same values were sent): do not save
+        if (changes.length === 0) {
+            return res.status(200).json({ settings: settingsView(settings.toObject()), changes: [], note: 'Nothing changed' })
+        }
+
+        // 5) Who made the change (from the admin's token, never from the body)
+        settings.updatedBy = req.user.id
+
+        // 6) Save. save() runs every rule in Settings.js, including "lowerFactor must
+        //    not be bigger than upperFactor" on the MERGED values. If one fails,
+        //    the catch below answers 400 and nothing is saved.
+        await settings.save()
+
+        // 7) Forget the remembered values, so the next estimate uses the new ones at once
+        settingsService.clearCache()
+
+        // AUDIT NOTE (task G): when the AuditLog model exists, record the change here:
+        //   AuditLog.create({ actor: req.user.id, action: 'settings.update', target: city,
+        //                     meta: changes, ip: req.ip })
+        // Until then the change is only written to the server log.
+        console.log(`Settings for ${city} changed by admin ${req.user.id}:`, JSON.stringify(changes))
+
+        res.status(200).json({ settings: settingsView(settings.toObject()), changes })
+    } catch (err) {
+        // A rule in Settings.js was broken by the new values (nothing was saved)
+        if (err.name === 'ValidationError') {
+            const messages = Object.values(err.errors).map((e) => e.message)
+            return res.status(400).json({ error: 'Invalid settings', details: messages })
+        }
+
+        console.error('updateSettings error:', err)
+        res.status(500).json({ error: 'Failed to update settings' })
+    }
+}
+
 module.exports = {
     listVehicles,
     getVehicleById,
     approveVehicle,
     rejectVehicle,
-    listRegistrations,      // NEW
-    approveRegistration,    // NEW
-    rejectRegistration,     // NEW
+    listRegistrations,
+    approveRegistration,
+    rejectRegistration,
+    getSettings,       // NEW
+    updateSettings,    // NEW
 }
